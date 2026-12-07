@@ -340,8 +340,15 @@ function Show-Status {
 function Get-PatchCopies {
     $copies = @()
     foreach ($path in @(Get-DriverCopies)) {
-        $bytes = [IO.File]::ReadAllBytes($path)
-        $site = Find-DynamicPatchSite -Data $bytes
+        try {
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $site = Find-DynamicPatchSite -Data $bytes
+        }
+        catch {
+            if ($path -ieq $Target) { throw }
+            Write-Host "跳过（无法识别补丁位置）：$path" -ForegroundColor Yellow
+            continue
+        }
         $copies += [pscustomobject]@{
             Path = $path
             Bytes = $bytes
@@ -360,16 +367,20 @@ function Apply-Patch {
     }
     $copies = @(Get-PatchCopies)
     $base = $copies[0]
+    $applyCopies = @($base)
     foreach ($copy in $copies) {
+        if ($copy.Path -ieq $base.Path) { continue }
         $diff = [FSR4PatchByteScan]::DiffRange($base.Bytes, $copy.Bytes)
         if ($diff -and ($diff[0] -ne $base.Offset -or $diff[1] -ne 2)) {
-            throw "同名副本与主驱动文件内容不一致，无法安全统一：$($copy.Path)。请重新安装 AMD 驱动后再试。"
+            Write-Host "跳过（与主驱动文件内容不一致，可能版本不同）：$($copy.Path)" -ForegroundColor Yellow
+            continue
         }
+        $applyCopies += $copy
     }
-    if (@($copies | Where-Object { $_.State -eq 'Legacy' }).Count -gt 0) {
+    if (@($applyCopies | Where-Object { $_.State -eq 'Legacy' }).Count -gt 0) {
         throw '当前驱动上是旧版本补丁（xor eax,eax）。请先运行“卸载补丁.cmd”，再重新安装。'
     }
-    $originalCopies = @($copies | Where-Object { $_.State -eq 'Original' })
+    $originalCopies = @($applyCopies | Where-Object { $_.State -eq 'Original' })
     if ($originalCopies.Count -eq 0) {
         Write-Host '补丁已应用，无需重复修改。' -ForegroundColor Green
         return
@@ -399,7 +410,7 @@ function Apply-Patch {
     }
 
     $targets = @()
-    foreach ($copy in $copies) {
+    foreach ($copy in $applyCopies) {
         $targets += [pscustomobject]@{ Path = $copy.Path; FileState = (Get-FileState $copy.Path) }
     }
     Write-Host "待统一写入的副本：$($targets.Count) 个"
@@ -467,17 +478,25 @@ function Restore-Original {
         if (-not (Test-Path -LiteralPath $entry.Path)) { continue }
         $current = [IO.File]::ReadAllBytes($entry.Path)
         if ($current.Length -ne $original.Length) {
-            throw "副本文件大小与备份不一致，已拒绝卸载补丁：$($entry.Path)"
+            if ($entry.Path -ieq $meta.TargetPath) {
+                throw "主驱动文件大小与备份不一致，已拒绝卸载补丁：$($entry.Path)"
+            }
+            Write-Host "跳过（文件大小与备份不一致）：$($entry.Path)" -ForegroundColor Yellow
+            continue
         }
         $diff = [FSR4PatchByteScan]::DiffRange($original, $current)
         if (-not $diff) { continue }
         if ($diff[0] -ne [int]$meta.PatchOffset -or $diff[1] -ne 2) {
-            throw "副本当前内容与记录的补丁状态不符，已拒绝卸载补丁：$($entry.Path)"
+            if ($entry.Path -ieq $meta.TargetPath) {
+                throw "主驱动文件内容与记录的补丁状态不符，已拒绝卸载补丁：$($entry.Path)"
+            }
+            Write-Host "跳过（内容与记录的补丁状态不符）：$($entry.Path)" -ForegroundColor Yellow
+            continue
         }
         $targets += $entry
     }
     if ($targets.Count -eq 0) {
-        Write-Host '所有同名副本都已是原版，无需修改。' -ForegroundColor Green
+        Write-Host '没有需要修改的副本。' -ForegroundColor Green
         return
     }
 
@@ -492,7 +511,7 @@ function Restore-Original {
             throw "卸载后文件校验失败：$($target.Path)"
         }
     }
-    Write-Host '补丁已卸载，驱动目录中的文件已恢复原版。' -ForegroundColor Green
+    Write-Host '补丁已卸载，记录的副本已恢复原版。' -ForegroundColor Green
     Write-Host '请重启电脑后再启动游戏。' -ForegroundColor Yellow
     Show-Status
 }
