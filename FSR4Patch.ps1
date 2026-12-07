@@ -19,6 +19,79 @@ function Get-Sha256([string]$Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToUpperInvariant()
 }
 
+function Get-FileState([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    $acl = Get-Acl -LiteralPath $Path
+    [pscustomobject]@{
+        Owner               = $acl.Owner
+        Sddl                = $acl.Sddl
+        CreationFileTimeUtc = "$($item.CreationTimeUtc.ToFileTimeUtc())"
+        WriteFileTimeUtc    = "$($item.LastWriteTimeUtc.ToFileTimeUtc())"
+    }
+}
+
+function Restore-FileState([string]$Path, $State) {
+    if (-not $State) { return }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force
+        $item.CreationTimeUtc = [datetime]::FromFileTimeUtc([int64]$State.CreationFileTimeUtc)
+        $item.LastWriteTimeUtc = [datetime]::FromFileTimeUtc([int64]$State.WriteFileTimeUtc)
+    }
+    catch {
+        Write-Host "时间戳还原失败：$($_.Exception.Message)" -ForegroundColor Yellow
+    }
+    if ($State.Sddl -match '^O:(S-[0-9-]+)') {
+        & icacls.exe $Path /setowner "*$($Matches[1])" | Out-Null
+    }
+    try {
+        $acl = Get-Acl -LiteralPath $Path
+        $acl.SetSecurityDescriptorSddlForm($State.Sddl)
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    }
+    catch {
+        Write-Host "权限还原失败：$($_.Exception.Message)，已重置为继承权限。" -ForegroundColor Yellow
+        Write-Host '请重新安装 AMD 驱动以恢复官方文件状态。' -ForegroundColor Yellow
+        & icacls.exe $Path /reset | Out-Null
+    }
+}
+
+function Write-ChangedBytes([string]$Path, [byte[]]$Bytes) {
+    $current = [IO.File]::ReadAllBytes($Path)
+    if ($current.Length -ne $Bytes.Length) {
+        throw "文件长度与预期不一致（当前 $($current.Length) 字节，预期 $($Bytes.Length) 字节），已停止写入。"
+    }
+    $range = [FSR4PatchByteScan]::DiffRange($current, $Bytes)
+    if (-not $range) { return }
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try {
+        $stream.Position = [int64]$range[0]
+        $stream.Write($Bytes, [int]$range[0], [int]$range[1])
+        $stream.Flush($true)
+    }
+    finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-TestState([byte[]]$Data, [int]$Offset) {
+    if ($Offset -lt 0 -or $Offset + 1 -ge $Data.Length) { return $null }
+    $b0 = $Data[$Offset]
+    $b1 = $Data[$Offset + 1]
+    if ($b0 -eq 0x85 -and $b1 -eq 0xC0) { return 'Original' }
+    if ($b0 -eq 0x39 -and $b1 -eq 0xC0) { return 'Patched' }
+    if ($b0 -eq 0x31 -and $b1 -eq 0xC0) { return 'Legacy' }
+    return $null
+}
+
+function Get-RivalCopies {
+    foreach ($sub in 'System32', 'SysWOW64') {
+        $path = [IO.Path]::GetFullPath((Join-Path $env:SystemRoot "$sub\amdxcffx64.dll"))
+        if ($path -ine $Target -and (Test-Path -LiteralPath $path)) {
+            [pscustomobject]@{ Path = $path }
+        }
+    }
+}
+
 if (-not ('FSR4PatchByteScan' -as [type])) {
     Add-Type -TypeDefinition @"
 using System;
@@ -51,6 +124,24 @@ public static class FSR4PatchByteScan
         }
         return results.ToArray();
     }
+
+    public static int[] DiffRange(byte[] current, byte[] target)
+    {
+        if (current == null || target == null || current.Length != target.Length)
+        {
+            throw new ArgumentException("length mismatch");
+        }
+        int start = -1;
+        int end = -1;
+        for (int i = 0; i < target.Length; i++)
+        {
+            if (current[i] == target[i]) continue;
+            if (start < 0) start = i;
+            end = i;
+        }
+        if (start < 0) return null;
+        return new int[] { start, end - start + 1 };
+    }
 }
 "@
 }
@@ -82,18 +173,14 @@ function Find-DynamicPatchSite([byte[]]$Data) {
     $primaryCandidates = @{}
     foreach ($match in $primary) {
         $testOffset = $match + 35
-        if ($testOffset + 1 -ge $Data.Length) { continue }
-        $b0 = $Data[$testOffset]
-        $b1 = $Data[$testOffset + 1]
-        if (($b0 -eq 0x85 -and $b1 -eq 0xC0) -or ($b0 -eq 0x31 -and $b1 -eq 0xC0)) {
-            $primaryCandidates[[int]$testOffset] = ($b0 -eq 0x31)
-        }
+        $state = Get-TestState -Data $Data -Offset $testOffset
+        if ($state) { $primaryCandidates[[int]$testOffset] = $state }
     }
     if ($primaryCandidates.Count -eq 1) {
         $testOffset = [int]@($primaryCandidates.Keys)[0]
         return [pscustomobject]@{
             TestOffset = $testOffset
-            AlreadyPatched = [bool]$primaryCandidates[$testOffset]
+            State = $primaryCandidates[$testOffset]
             Method = '主代码特征（AMD 公钥比较）'
         }
     }
@@ -111,18 +198,15 @@ function Find-DynamicPatchSite([byte[]]$Data) {
         $local = @(Find-MaskMatches -Data $window -PatternText $TestCmovePattern)
         foreach ($localOffset in $local) {
             $testOffset = $anchor + $localOffset
-            $b0 = $Data[$testOffset]
-            $b1 = $Data[$testOffset + 1]
-            if (($b0 -eq 0x85 -and $b1 -eq 0xC0) -or ($b0 -eq 0x31 -and $b1 -eq 0xC0)) {
-                $testCandidates[[int]$testOffset] = ($b0 -eq 0x31)
-            }
+            $state = Get-TestState -Data $Data -Offset $testOffset
+            if ($state) { $testCandidates[[int]$testOffset] = $state }
         }
     }
     if ($testCandidates.Count -eq 1) {
         $testOffset = [int]@($testCandidates.Keys)[0]
         return [pscustomobject]@{
             TestOffset = $testOffset
-            AlreadyPatched = [bool]$testCandidates[$testOffset]
+            State = $testCandidates[$testOffset]
             Method = '备用代码特征（公钥长度/条件移动）'
         }
     }
@@ -183,7 +267,8 @@ function Assert-Admin {
 function Invoke-WithAclWriteAccess {
     param(
         [scriptblock]$WriteAction,
-        [hashtable]$Context = @{}
+        [hashtable]$Context = @{},
+        $FileState = $null
     )
     Assert-Admin
     & takeown.exe /f $Target /a | Out-Null
@@ -192,8 +277,13 @@ function Invoke-WithAclWriteAccess {
         & $WriteAction $Context
     }
     finally {
-        & icacls.exe $Target /setowner '*S-1-5-18' | Out-Null
-        & icacls.exe $Target /reset | Out-Null
+        if ($FileState) {
+            Restore-FileState -Path $Target -State $FileState
+        }
+        else {
+            & icacls.exe $Target /setowner '*S-1-5-18' | Out-Null
+            & icacls.exe $Target /reset | Out-Null
+        }
     }
 }
 
@@ -211,31 +301,18 @@ function Show-Status {
     if ($meta -and $meta.TargetPath -and $meta.TargetPath -ieq $Target) {
         $metaMatchesTarget = $true
     }
+    $site = $null
+    try {
+        $site = Find-DynamicPatchSite -Data ([IO.File]::ReadAllBytes($Target))
+    }
+    catch { }
     $state = '未知（未识别到唯一代码特征）'
-    $color = 'Yellow'
-    if ($metaMatchesTarget -and $sha -ieq $meta.PatchedHash) {
-        $state = "已打补丁：$($meta.Method)"
-        $color = 'Green'
-    }
-    elseif ($metaMatchesTarget -and $sha -ieq $meta.OriginalHash) {
-        $state = '原版（补丁已卸载）'
-    }
-    else {
-        try {
-            $scanBytes = [IO.File]::ReadAllBytes($Target)
-            $scanSite = Find-DynamicPatchSite -Data $scanBytes
-            if ($scanSite.AlreadyPatched) {
-                $state = '已打补丁（没有本地补丁记录）'
-                $color = 'Green'
-            }
-            else {
-                $state = '原版（可以安装补丁）'
-                $color = 'Yellow'
-            }
-        }
-        catch {
-            $state = '未知（未识别到唯一代码特征）'
-            $color = 'Red'
+    $color = 'Red'
+    if ($site) {
+        switch ($site.State) {
+            'Patched' { $state = '已打补丁（cmp eax,eax）'; $color = 'Green' }
+            'Legacy' { $state = '旧版补丁（xor eax,eax），需卸载后重新安装'; $color = 'Yellow' }
+            'Original' { $state = '原版（可以安装补丁）'; $color = 'Yellow' }
         }
     }
     Write-Host "定位方式：$TargetSource"
@@ -246,6 +323,20 @@ function Show-Status {
         Write-Host "原始备份：$($meta.BackupPath)"
     }
     Write-Host "补丁状态：$state" -ForegroundColor $color
+
+    $mismatch = 0
+    foreach ($rival in @(Get-RivalCopies)) {
+        if ((Get-Sha256 $rival.Path) -ieq $sha) {
+            Write-Host "同名副本：$($rival.Path)（内容一致）" -ForegroundColor DarkGray
+        }
+        else {
+            $mismatch++
+            Write-Host "同名副本：$($rival.Path)（内容不同）" -ForegroundColor Yellow
+        }
+    }
+    if ($mismatch -gt 0) {
+        Write-Host '警告：存在与当前驱动目录内容不同的同名副本，系统和游戏可能加载到其中任意一份。' -ForegroundColor Yellow
+    }
 }
 
 function Apply-Patch {
@@ -253,22 +344,18 @@ function Apply-Patch {
     if ([string]::IsNullOrWhiteSpace($Target) -or -not (Test-Path -LiteralPath $Target)) {
         throw '无法定位当前正在使用的 amdxcffx64.dll。'
     }
-    $sha = Get-Sha256 $Target
-    $meta = Read-PatchMetadata
-    if ($meta -and $meta.TargetPath -ieq $Target -and $sha -ieq $meta.PatchedHash) {
+    $site = Find-DynamicPatchSite -Data ([IO.File]::ReadAllBytes($Target))
+    if ($site.State -eq 'Patched') {
         Write-Host '补丁已应用，无需重复修改。' -ForegroundColor Green
         return
     }
-
-    $bytes = [IO.File]::ReadAllBytes($Target)
-    $site = Find-DynamicPatchSite -Data $bytes
-    if ($site.AlreadyPatched) {
-        Write-Host '检测到当前驱动已经安装过 P2 补丁，无需重复安装。' -ForegroundColor Green
-        return
+    if ($site.State -eq 'Legacy') {
+        throw '当前驱动上是旧版本补丁（xor eax,eax）。请先运行“卸载补丁.cmd”，再重新安装。'
     }
     $patchOffset = [int]$site.TestOffset
     Write-Host "已定位补丁位置：文件偏移 0x$('{0:X}' -f $patchOffset)，方式：$($site.Method)" -ForegroundColor Green
 
+    $sha = Get-Sha256 $Target
     $version = (Get-Item -LiteralPath $Target).VersionInfo.FileVersion
     $safeVersion = ($version -replace '[^0-9A-Za-z._-]', '_')
     if ([string]::IsNullOrWhiteSpace($safeVersion)) { $safeVersion = 'unknown' }
@@ -284,21 +371,23 @@ function Apply-Patch {
         throw "现有备份的哈希与当前文件不一致：$backup"
     }
 
+    $fileState = Get-FileState $Target
+    Write-Host "原始属主：$($fileState.Owner)"
     Invoke-WithAclWriteAccess -WriteAction {
         param($ctx)
-        $offset = [int]$ctx.PatchOffset
+        $offset = [int]$ctx.Offset
         $data = [IO.File]::ReadAllBytes($Target)
         if ($data[$offset] -ne 0x85 -or $data[$offset + 1] -ne 0xC0) {
-            throw "补丁偏移 0x$('{0:X}' -f $offset)."
+            throw "补丁偏移 0x$('{0:X}' -f $offset) 处已不是 test eax,eax，文件未修改。"
         }
-        $data[$offset] = 0x31
+        $data[$offset] = 0x39
         $data[$offset + 1] = 0xC0
-        [IO.File]::WriteAllBytes($Target, $data)
-    } -Context @{ PatchOffset = $patchOffset }
+        Write-ChangedBytes -Path $Target -Bytes $data
+    } -Context @{ Offset = $patchOffset } -FileState $fileState
 
     $newSha = Get-Sha256 $Target
     $verify = [IO.File]::ReadAllBytes($Target)
-    if ($newSha -eq $sha -or $verify[$patchOffset] -ne 0x31 -or $verify[$patchOffset + 1] -ne 0xC0) {
+    if ($newSha -eq $sha -or $verify[$patchOffset] -ne 0x39 -or $verify[$patchOffset + 1] -ne 0xC0) {
         throw '补丁校验失败。'
     }
     Write-PatchMetadata ([pscustomobject]@{
@@ -309,8 +398,10 @@ function Apply-Patch {
         PatchOffset = $patchOffset
         Method = $site.Method
         BackupPath = $backup
+        FileState = $fileState
     })
     Write-Host 'P2 补丁应用成功。' -ForegroundColor Green
+    Write-Host '请重启电脑后再启动游戏：重启前驱动文件缓存状态不确定。' -ForegroundColor Yellow
     Show-Status
 }
 
@@ -333,6 +424,9 @@ function Restore-Original {
     }
 
     $backup = $meta.BackupPath
+    if ([string]::IsNullOrWhiteSpace($backup)) {
+        throw '补丁记录中没有原始备份路径，无法自动卸载补丁。'
+    }
     if (-not [IO.Path]::IsPathRooted($backup)) {
         $backup = Join-Path $BackupDir $backup
     }
@@ -346,12 +440,13 @@ function Restore-Original {
     Show-Status
     Invoke-WithAclWriteAccess -WriteAction {
         param($ctx)
-        Copy-Item -LiteralPath $ctx.Backup -Destination $Target -Force
-    } -Context @{ Backup = $backup }
+        Write-ChangedBytes -Path $Target -Bytes ([IO.File]::ReadAllBytes($ctx.Backup))
+    } -Context @{ Backup = $backup } -FileState $meta.FileState
     if ((Get-Sha256 $Target) -ne $meta.OriginalHash) {
         throw '卸载后文件校验失败。'
     }
     Write-Host '补丁已卸载，DriverStore 原始文件已恢复。' -ForegroundColor Green
+    Write-Host '请重启电脑后再启动游戏。' -ForegroundColor Yellow
     Show-Status
 }
 
