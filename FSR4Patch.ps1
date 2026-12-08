@@ -55,15 +55,15 @@ function Restore-FileState([string]$Path, $State) {
     }
 }
 
-function Write-ChangedBytes([string]$Path, [byte[]]$Bytes) {
-    $current = [IO.File]::ReadAllBytes($Path)
-    if ($current.Length -ne $Bytes.Length) {
-        throw "文件长度与预期不一致（当前 $($current.Length) 字节，预期 $($Bytes.Length) 字节），已停止写入。"
-    }
-    $ranges = [FSR4PatchByteScan]::DiffRanges($current, $Bytes, 0)
-    if ($ranges.Count -eq 0) { return }
-    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+function Write-ChangedBytes([string]$Path, [byte[]]$Bytes, [string]$ExpectedHash, [string]$DesiredHash = (Get-BytesSha256 $Bytes)) {
+    if ((Get-Sha256 $Path) -eq $DesiredHash) { return }
+    $stream = [IO.File]::Open($Path, 'Open', 'ReadWrite', 'Read')
     try {
+        if ($stream.Length -ne $Bytes.Length) { throw "写入前文件长度已变化：$Path" }
+        $current = [IO.BinaryReader]::new($stream).ReadBytes($Bytes.Length)
+        $ranges = [FSR4PatchByteScan]::DiffRanges($current, $Bytes, 0)
+        if ($ranges.Count -eq 0) { return } # 另一个路径可能是已写入文件的硬链接
+        if ((Get-BytesSha256 $current) -ne $ExpectedHash) { throw "写入前文件内容已变化：$Path" }
         for ($i = 0; $i -lt $ranges.Count; $i += 2) {
             $stream.Position = [int64]$ranges[$i]
             $stream.Write($Bytes, [int]$ranges[$i], [int]$ranges[$i + 1])
@@ -75,8 +75,7 @@ function Write-ChangedBytes([string]$Path, [byte[]]$Bytes) {
     }
 }
 
-function Add-CrashFix([byte[]]$Bytes, $Site) {
-    $patched = [byte[]]$Bytes.Clone()
+function Add-CrashFix([byte[]]$Patched, $Site) {
     [Array]::Copy([byte[]](0x00, 0xB2, 0x06, 0x00), 0, $patched, [int]$Site.WrapperSizeRaw, 4)
     [Array]::Copy([FSR4PatchByteScan]::BuildCrashFixStub($Site.ReturnTargetRva, $Site.CaveRva), 0, $patched, [int]$Site.CaveRaw, 23)
     [Array]::Copy([FSR4PatchByteScan]::BuildJump($Site.HookSiteRva, $Site.CaveRva), 0, $patched, [int]$Site.HookRaw, 5)
@@ -87,7 +86,6 @@ function Add-CrashFix([byte[]]$Bytes, $Site) {
     if ($checkSum) {
         [Array]::Copy([BitConverter]::GetBytes([int]$checkSum[1]), 0, $patched, [int]$checkSum[0], 4)
     }
-    return , $patched
 }
 
 function Get-TestState([byte[]]$Data, [int]$Offset) {
@@ -188,6 +186,14 @@ public static class FSR4PatchByteScan
         return results.ToArray();
     }
 
+    public static bool IsPatchState(byte[] data, byte[] original, byte[] patched)
+    {
+        if (patched == null || data.Length != original.Length || data.Length != patched.Length) return false;
+        for (int i = 0; i < data.Length; i++)
+            if (data[i] != original[i] && data[i] != patched[i]) return false;
+        return true;
+    }
+
     public static int[] DiffRanges(byte[] left, byte[] right, int maxBlocks)
     {
         if (left == null || right == null || left.Length != right.Length)
@@ -247,9 +253,17 @@ public static class FSR4PatchByteScan
 
     public static Fsr4CrashFixSite FindCrashFix(byte[] data)
     {
+        foreach (var sec in ExecutableSections(data))
+        {
+            var site = FindCrashFixInSection(data, sec);
+            if (site.Available) return site;
+        }
+        return new Fsr4CrashFixSite();
+    }
+
+    private static Fsr4CrashFixSite FindCrashFixInSection(byte[] data, Fsr4PeSection sec)
+    {
         var result = new Fsr4CrashFixSite();
-        var sections = ExecutableSections(data);
-        if (sections.Length == 0) return result;
 
         var alloc = MaskedPattern.Parse("BA ?? ?? ?? 00 48 85 C9 74 13 4C 8B 41 08 48 8B 09 41 FF D0 48 C7 00 00 00 00 00");
         var store = MaskedPattern.Parse("FF 50 18 8B F8 85 C0 75 05 48 89 1E EB ??");
@@ -263,85 +277,66 @@ public static class FSR4PatchByteScan
             0x48, 0x89, 0x1E, 0xE9
         };
 
-        foreach (var sec in sections)
+        foreach (int allocRaw in FindInRange(data, sec.RawOffset, sec.RawSize, alloc.Bytes, alloc.Mask))
         {
-            var hits = FindInRange(data, sec.RawOffset, sec.RawSize, alloc.Bytes, alloc.Mask);
-            var allocSites = new List<int>();
-            var allocPatched = new List<bool>();
-            foreach (int hit in hits)
-            {
-                if (BytesMatchAt(data, hit + 1, originalSize))
-                {
-                    allocSites.Add(hit);
-                    allocPatched.Add(false);
-                }
-                else if (BytesMatchAt(data, hit + 1, patchedSize))
-                {
-                    allocSites.Add(hit);
-                    allocPatched.Add(true);
-                }
-            }
-            if (allocSites.Count != 1) continue;
-
-            int allocRaw = allocSites[0];
+            bool isOriginal = BytesMatchAt(data, allocRaw + 1, originalSize);
+            if (!isOriginal && !BytesMatchAt(data, allocRaw + 1, patchedSize)) continue;
             int windowLength = Math.Min(0x160, sec.RawOffset + sec.RawSize - allocRaw);
-
-            if (!allocPatched[0])
+            var pattern = isOriginal ? store : storePatched;
+            foreach (int hit in FindInRange(data, allocRaw, windowLength, pattern.Bytes, pattern.Mask))
             {
-                var storeHits = FindInRange(data, allocRaw, windowLength, store.Bytes, store.Mask);
-                if (storeHits.Length != 1) continue;
-
-                int hookRaw = storeHits[0] + 9;
-                uint hookRva = sec.VirtualAddress + (uint)(hookRaw - sec.RawOffset);
-                sbyte shortJump = unchecked((sbyte)data[hookRaw + 4]);
-
-                int caveRaw = (sec.RawOffset + (int)sec.VirtualSize + 15) & ~15;
-                if (caveRaw < sec.RawOffset || caveRaw + 32 > sec.RawOffset + sec.RawSize) continue;
-                bool zero = true;
-                for (int k = 0; k < 32; k++)
+                if (isOriginal)
                 {
-                    if (data[caveRaw + k] != 0) { zero = false; break; }
+                    int hookRaw = hit + 9;
+                    uint hookRva = sec.VirtualAddress + (uint)(hookRaw - sec.RawOffset);
+                    sbyte shortJump = unchecked((sbyte)data[hookRaw + 4]);
+
+                    int caveRaw = (sec.RawOffset + (int)sec.VirtualSize + 15) & ~15;
+                    if (caveRaw < sec.RawOffset || caveRaw + 32 > sec.RawOffset + sec.RawSize) continue;
+                    bool zero = true;
+                    for (int k = 0; k < 32; k++)
+                    {
+                        if (data[caveRaw + k] != 0) { zero = false; break; }
+                    }
+                    if (!zero) continue;
+                    if (result.Available) return new Fsr4CrashFixSite();
+
+                    result.Available = true;
+                    result.AlreadyPatched = false;
+                    result.WrapperSizeRaw = allocRaw + 1;
+                    result.HookRaw = hookRaw;
+                    result.CaveRaw = caveRaw;
+                    result.SectionHeaderOffset = sec.HeaderOffset;
+                    result.HookSiteRva = hookRva;
+                    result.CaveRva = sec.VirtualAddress + (uint)(caveRaw - sec.RawOffset);
+                    result.ReturnTargetRva = (uint)((long)(hookRva + 5) + shortJump);
+                    result.TextVirtualSize = sec.VirtualSize;
+                    result.TextNewVirtualSize = Math.Max(sec.VirtualSize, (uint)(caveRaw - sec.RawOffset + 32));
+                    continue;
                 }
-                if (!zero) continue;
+
+                int hookPatchedRaw = hit + 9;
+                uint hookPatchedRva = sec.VirtualAddress + (uint)(hookPatchedRaw - sec.RawOffset);
+                uint caveRva = (uint)((long)(hookPatchedRva + 5) + BitConverter.ToInt32(data, hookPatchedRaw + 1));
+                if (caveRva < sec.VirtualAddress) continue;
+                long caveRawLong = (long)sec.RawOffset + (long)(caveRva - sec.VirtualAddress);
+                if (caveRawLong < sec.RawOffset || caveRawLong + 23 > sec.RawOffset + sec.RawSize) continue;
+                int cavePatchedRaw = (int)caveRawLong;
+                if (!BytesMatchAt(data, cavePatchedRaw, stubHead)) continue;
+                if (result.Available) return new Fsr4CrashFixSite();
 
                 result.Available = true;
-                result.AlreadyPatched = false;
+                result.AlreadyPatched = true;
                 result.WrapperSizeRaw = allocRaw + 1;
-                result.HookRaw = hookRaw;
-                result.CaveRaw = caveRaw;
+                result.HookRaw = hookPatchedRaw;
+                result.CaveRaw = cavePatchedRaw;
                 result.SectionHeaderOffset = sec.HeaderOffset;
-                result.HookSiteRva = hookRva;
-                result.CaveRva = sec.VirtualAddress + (uint)(caveRaw - sec.RawOffset);
-                result.ReturnTargetRva = (uint)((long)(hookRva + 5) + shortJump);
+                result.HookSiteRva = hookPatchedRva;
+                result.CaveRva = caveRva;
+                result.ReturnTargetRva = (uint)((long)(caveRva + 23) + BitConverter.ToInt32(data, cavePatchedRaw + 19));
                 result.TextVirtualSize = sec.VirtualSize;
-                result.TextNewVirtualSize = Math.Max(sec.VirtualSize, (uint)(caveRaw - sec.RawOffset + 32));
-                return result;
+                result.TextNewVirtualSize = sec.VirtualSize;
             }
-
-            var patchedHits = FindInRange(data, allocRaw, windowLength, storePatched.Bytes, storePatched.Mask);
-            if (patchedHits.Length != 1) continue;
-
-            int hookPatchedRaw = patchedHits[0] + 9;
-            uint hookPatchedRva = sec.VirtualAddress + (uint)(hookPatchedRaw - sec.RawOffset);
-            uint caveRva = (uint)((long)(hookPatchedRva + 5) + BitConverter.ToInt32(data, hookPatchedRaw + 1));
-            if (caveRva < sec.VirtualAddress) continue;
-            long caveRawLong = (long)sec.RawOffset + (long)(caveRva - sec.VirtualAddress);
-            if (caveRawLong < sec.RawOffset || caveRawLong + 23 > sec.RawOffset + sec.RawSize) continue;
-            int cavePatchedRaw = (int)caveRawLong;
-            if (!BytesMatchAt(data, cavePatchedRaw, stubHead)) continue;
-
-            result.Available = true;
-            result.AlreadyPatched = true;
-            result.WrapperSizeRaw = allocRaw + 1;
-            result.HookRaw = hookPatchedRaw;
-            result.CaveRaw = cavePatchedRaw;
-            result.SectionHeaderOffset = sec.HeaderOffset;
-            result.HookSiteRva = hookPatchedRva;
-            result.CaveRva = caveRva;
-            result.ReturnTargetRva = (uint)((long)(caveRva + 23) + BitConverter.ToInt32(data, cavePatchedRaw + 19));
-            result.TextVirtualSize = sec.VirtualSize;
-            result.TextNewVirtualSize = sec.VirtualSize;
-            return result;
         }
 
         return result;
@@ -370,17 +365,23 @@ public static class FSR4PatchByteScan
         return jump;
     }
 
-    public static int[] PeCheckSum(byte[] data)
+    public static int PeCheckSumOffset(byte[] data)
     {
-        if (data == null || data.Length < 0x100) return null;
-        if (data[0] != (byte)'M' || data[1] != (byte)'Z') return null;
+        if (data == null || data.Length < 0x100) return -1;
+        if (data[0] != (byte)'M' || data[1] != (byte)'Z') return -1;
         int peOff = BitConverter.ToInt32(data, 0x3C);
-        if (peOff <= 0 || peOff + 24 + 68 > data.Length) return null;
+        if (peOff <= 0 || peOff > data.Length - 24 - 68) return -1;
         if (data[peOff] != (byte)'P' || data[peOff + 1] != (byte)'E' || data[peOff + 2] != 0 || data[peOff + 3] != 0)
         {
-            return null;
+            return -1;
         }
-        int fieldOffset = peOff + 24 + 64;
+        return peOff + 24 + 64;
+    }
+
+    public static int[] PeCheckSum(byte[] data)
+    {
+        int fieldOffset = PeCheckSumOffset(data);
+        if (fieldOffset < 0) return null;
         ulong sum = 0;
         int even = data.Length & ~1;
         for (int i = 0; i < even; i += 2)
@@ -503,21 +504,41 @@ function Find-DynamicPatchSite([byte[]]$Data) {
 function Read-PatchMetadata {
     if (Test-Path -LiteralPath $RegistryFile) {
         try {
-            return (Get-Content -Raw -LiteralPath $RegistryFile | ConvertFrom-Json)
+            $meta = Get-Content -Raw -LiteralPath $RegistryFile | ConvertFrom-Json
+            if (-not $meta.OriginalHash -or -not $meta.PatchedHash) { throw '缺少文件哈希' }
+            return $meta
         }
         catch {
-            return $null
+            throw "无法读取恢复记录，已停止操作，请保留备份：$RegistryFile（$($_.Exception.Message)）"
         }
     }
     return $null
+}
+
+function Get-ByteChanges([byte[]]$Original, [byte[]]$Patched) {
+    $diffs = [FSR4PatchByteScan]::DiffRanges($Original, $Patched, 0)
+    for ($i = 0; $i -lt $diffs.Count; $i += 2) {
+        @{ Offset = $diffs[$i]; Bytes = [Convert]::ToBase64String($Patched, $diffs[$i], $diffs[$i + 1]) }
+    }
 }
 
 function Write-PatchMetadata($Metadata) {
     if (-not (Test-Path -LiteralPath $BackupDir)) {
         New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
     }
-    $Metadata | ConvertTo-Json -Depth 6 |
-        Set-Content -LiteralPath $RegistryFile -Encoding UTF8
+    $temp = Join-Path $BackupDir ([IO.Path]::GetRandomFileName())
+    try {
+        [IO.File]::WriteAllText($temp, ($Metadata | ConvertTo-Json -Depth 6), [Text.Encoding]::UTF8)
+        if ([IO.File]::Exists($RegistryFile)) {
+            [IO.File]::Replace($temp, $RegistryFile, [NullString]::Value)
+        }
+        else {
+            [IO.File]::Move($temp, $RegistryFile)
+        }
+    }
+    finally {
+        [IO.File]::Delete($temp)
+    }
 }
 
 function Resolve-CurrentTarget {
@@ -608,9 +629,9 @@ function Get-PatchRanges([byte[]]$Data, $Site) {
         $ranges += [pscustomobject]@{ Start = [int]$crash.CaveRaw; Length = 23 }
         $ranges += [pscustomobject]@{ Start = [int]$crash.SectionHeaderOffset + 8; Length = 4 }
     }
-    $checkSum = [FSR4PatchByteScan]::PeCheckSum($Data)
-    if ($checkSum) {
-        $ranges += [pscustomobject]@{ Start = [int]$checkSum[0]; Length = 4 }
+    $offset = [FSR4PatchByteScan]::PeCheckSumOffset($Data)
+    if ($offset -ge 0) {
+        $ranges += [pscustomobject]@{ Start = $offset; Length = 4 }
     }
     return $ranges
 }
@@ -702,6 +723,8 @@ function Apply-Patch {
     if ([string]::IsNullOrWhiteSpace($Target) -or -not (Test-Path -LiteralPath $Target)) {
         throw '无法定位当前正在使用的 amdxcffx64.dll。'
     }
+    $previous = Read-PatchMetadata
+    if ($previous.Pending) { throw '上次操作未完成，请先运行“卸载补丁.cmd”恢复原始文件。' }
     $copies = @(Get-PatchCopies)
     $base = $copies[0]
     $baseSite = $base.Site
@@ -719,8 +742,9 @@ function Apply-Patch {
         $applyCopies += $copy
     }
 
-    $originalCopies = @($applyCopies | Where-Object { $_.Site.State -eq 'Original' })
+    $originalCopies = @($applyCopies | Where-Object { $_.Site.State -eq 'Original' -and -not $_.Site.CrashFix.AlreadyPatched })
     if ($originalCopies.Count -eq 0) {
+        if ($applyCopies.Site.State -contains 'Original') { throw '仅找到已含防闪退修改的副本，不能用作原始备份。' }
         $missing = @($applyCopies | Where-Object { $_.Site.CrashFix.Available -and -not $_.Site.CrashFix.AlreadyPatched })
         if ($missing.Count -gt 0) {
             throw '当前驱动已打 FSR 4 补丁，但缺少防闪退补丁。请先运行“卸载补丁.cmd”，再重新安装。'
@@ -731,14 +755,14 @@ function Apply-Patch {
 
     $origin = $originalCopies[0]
     $crashSite = $origin.Site.CrashFix
-    $crashPending = $crashSite.Available -and -not $crashSite.AlreadyPatched
+    $crashPending = $crashSite.Available
     $patchOffset = $origin.Site.TestOffset
     $original = $origin.Bytes
     $patched = [byte[]]$original.Clone()
     $patched[$patchOffset] = 0x39
     $patched[$patchOffset + 1] = 0xC0
     if ($crashPending) {
-        $patched = Add-CrashFix -Bytes $patched -Site $crashSite
+        Add-CrashFix -Patched $patched -Site $crashSite
     }
     $sha = Get-BytesSha256 $original
     $newSha = Get-BytesSha256 $patched
@@ -753,28 +777,24 @@ function Apply-Patch {
     if (-not (Test-Path -LiteralPath $backup)) {
         [IO.File]::WriteAllBytes($backup, $original)
     }
-    elseif ((Get-Sha256 $backup) -ne $sha) {
+    if ((Get-Sha256 $backup) -ne $sha) {
         throw "现有备份的哈希与当前文件不一致：$backup"
     }
 
     $targets = @()
     foreach ($copy in $applyCopies) {
-        $targets += [pscustomobject]@{ Path = $copy.Path; FileState = (Get-FileState $copy.Path) }
-    }
-    Write-Host "待统一写入的副本：$($targets.Count) 个"
-    Invoke-WithAclWriteAccess -WriteAction {
-        param($ctx)
-        foreach ($copy in $ctx.Copies) {
-            Write-ChangedBytes -Path $copy.Path -Bytes $ctx.Bytes
+        $hash = Get-BytesSha256 $copy.Bytes
+        if (($copy.Site.State -eq 'Original' -and $hash -ne $sha) -or
+            -not [FSR4PatchByteScan]::IsPatchState($copy.Bytes, $original, $patched)) {
+            if ($copy.Path -ieq $Target) { throw '主驱动文件与原始备份不匹配，未写入。' }
+            Write-Host "跳过（不能用同一份备份恢复）：$($copy.Path)" -ForegroundColor Yellow
+            continue
         }
-    } -Context @{ Copies = $targets; Bytes = $patched } -Copies $targets
-
-    foreach ($target in $targets) {
-        if ((Get-Sha256 $target.Path) -ne $newSha) {
-            throw "补丁校验失败：$($target.Path)"
-        }
+        $targets += [pscustomobject]@{ Path = $copy.Path; Hash = $hash; FileState = (Get-FileState $copy.Path) }
     }
-    Write-PatchMetadata ([pscustomobject]@{
+    $meta = [pscustomobject]@{
+        Pending      = $true
+        Changes      = @(Get-ByteChanges $original $patched)
         TargetPath   = $Target
         FileVersion  = $version
         OriginalHash = $sha
@@ -784,7 +804,21 @@ function Apply-Patch {
         CrashFix     = [bool]$crashPending
         BackupPath   = $backup
         Copies       = $targets
-    })
+    }
+    Write-PatchMetadata $meta
+    $writes = @($targets | Where-Object { $_.Hash -ne $newSha })
+    Write-Host "需写入的副本：$($writes.Count) 个"
+    Invoke-WithAclWriteAccess -WriteAction {
+        param($ctx)
+        foreach ($copy in $ctx.Copies) {
+            Write-ChangedBytes $copy.Path $ctx.Bytes $copy.Hash $ctx.DesiredHash
+        }
+    } -Context @{ Copies = $writes; Bytes = $patched; DesiredHash = $newSha } -Copies $writes
+    foreach ($copy in $targets) {
+        if ((Get-Sha256 $copy.Path) -ne $newSha) { throw "补丁校验失败：$($copy.Path)" }
+    }
+    $meta.Pending = $false
+    Write-PatchMetadata $meta
     Write-Host 'P2 补丁应用成功。' -ForegroundColor Green
     if ($crashPending) {
         Write-Host 'P3 防闪退补丁应用成功（封装体扩展至 0x6B200）。' -ForegroundColor Green
@@ -818,12 +852,15 @@ function Resolve-RestoreBackup($Meta) {
     return $null
 }
 
-function Test-PatchedBytes([byte[]]$Data, [byte[]]$Original, $Meta) {
-    if ($Meta.PatchedHash -and (Get-BytesSha256 $Data) -eq $Meta.PatchedHash) { return $true }
-    if ($Data.Length -ne $Original.Length) { return $false }
-    if ($null -eq $Meta.PatchOffset -or [int]$Meta.PatchOffset -le 0) { return $false }
-    $state = Get-TestState -Data $Data -Offset ([int]$Meta.PatchOffset)
-    return ($state -eq 'Patched' -or $state -eq 'Legacy')
+function Get-RecordedPatchedBytes([byte[]]$Original, $Meta) {
+    if (-not $Meta.Changes) { return $null } # 旧记录只能按完整哈希恢复
+    $patched = [byte[]]$Original.Clone()
+    foreach ($change in $Meta.Changes) {
+        $bytes = [Convert]::FromBase64String($change.Bytes)
+        [Array]::Copy($bytes, 0, $patched, [int]$change.Offset, $bytes.Length)
+    }
+    if ((Get-BytesSha256 $patched) -ne $Meta.PatchedHash) { throw '恢复记录中的字节与补丁哈希不符，未写入。' }
+    return ,$patched
 }
 
 function Restore-Original {
@@ -842,54 +879,73 @@ function Restore-Original {
         throw "备份文件的 SHA256 与记录不一致，已停止写入：$backup"
     }
 
+    $patched = Get-RecordedPatchedBytes $original $meta
     Show-Status
-    $paths = @()
-    foreach ($entry in @($meta.Copies)) {
-        if ($entry -and $entry.Path) { $paths += [string]$entry.Path }
-    }
-    if ($meta.TargetPath) { $paths += [string]$meta.TargetPath }
-    if ($Target) { $paths += $Target }
-    $paths = @($paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
+    $recorded = @($meta.Copies | ForEach-Object { if ($_.Path) { [string]$_.Path } })
+    if ($meta.TargetPath -is [string]) { $recorded += $meta.TargetPath }
+    $paths = @(($recorded + @($Target)) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
     if ($paths.Count -eq 0) {
-        Write-Host '补丁记录中的驱动文件已不存在（可能已被驱动更新清理），无需卸载。' -ForegroundColor Green
-        return
+        Write-Host '补丁记录中的驱动文件已不存在（可能已被驱动更新清理），无需卸载。' -ForegroundColor Yellow
     }
 
     $targets = @()
+    $skipped = 0
+    $legacyPatched = $null
     foreach ($path in $paths) {
         $current = [IO.File]::ReadAllBytes($path)
-        if ((Get-BytesSha256 $current) -eq $originalSha) { continue }
-        if (-not (Test-PatchedBytes -Data $current -Original $original -Meta $meta)) {
+        $hash = Get-BytesSha256 $current
+        $entry = $meta.Copies | Where-Object { $_.Path -ieq $path } | Select-Object -First 1
+        $state = $entry.FileState
+        if ($hash -eq $originalSha) {
+            if (-not $meta.Pending -or -not $state) { continue }
+            $now = Get-FileState $path
+            if ($now.Sddl -eq $state.Sddl -and $now.WriteFileTimeUtc -eq $state.WriteFileTimeUtc -and
+                $now.CreationFileTimeUtc -eq $state.CreationFileTimeUtc) { continue }
+        }
+        elseif ($hash -eq $meta.PatchedHash) {
+            if (-not $patched) { $legacyPatched = $current }
+        }
+        elseif ($path -notin $recorded -or -not [FSR4PatchByteScan]::IsPatchState($current, $original, $patched)) {
             Write-Host "跳过（与补丁记录不符，可能已被驱动更新覆盖）：$path" -ForegroundColor Yellow
+            $skipped++
             continue
         }
-        $targets += [pscustomobject]@{ Path = $path; FileState = (Get-FileState $path) }
+        if (-not $state) { $state = Get-FileState $path }
+        $targets += [pscustomobject]@{ Path = $path; Hash = $hash; FileState = $state }
     }
 
-    if ($targets.Count -eq 0) {
-        Write-Host '当前驱动文件已是官方原版或已被驱动更新覆盖，未做修改。' -ForegroundColor Green
-        return
-    }
-    Invoke-WithAclWriteAccess -WriteAction {
-        param($ctx)
-        foreach ($copy in $ctx.Copies) {
-            Write-ChangedBytes -Path $copy.Path -Bytes $ctx.Bytes
+    if ($targets.Count) {
+        if ($legacyPatched) {
+            $meta | Add-Member Changes @(Get-ByteChanges $original $legacyPatched) -Force
         }
-    } -Context @{ Copies = $targets; Bytes = $original } -Copies $targets
-    foreach ($target in $targets) {
-        if ((Get-Sha256 $target.Path) -ne $originalSha) {
-            throw "卸载后文件校验失败：$($target.Path)"
+        if ($legacyPatched -or -not $meta.Pending) {
+            $meta | Add-Member Pending $true -Force
+            Write-PatchMetadata $meta
         }
+        Invoke-WithAclWriteAccess -WriteAction {
+            param($ctx)
+            foreach ($copy in $ctx.Copies) {
+                Write-ChangedBytes $copy.Path $ctx.Bytes $copy.Hash $ctx.DesiredHash
+            }
+        } -Context @{ Copies = $targets; Bytes = $original; DesiredHash = $originalSha } -Copies $targets
+        foreach ($copy in $targets) {
+            if ((Get-Sha256 $copy.Path) -ne $originalSha) { throw "卸载后文件校验失败：$($copy.Path)" }
+        }
+        Write-Host "已校验并恢复 $($targets.Count) 个副本。请重启电脑后再启动游戏。" -ForegroundColor Green
     }
-    Write-Host "补丁已卸载，记录的 $($targets.Count) 个副本已恢复原版。" -ForegroundColor Green
-    Write-Host '请重启电脑后再启动游戏。' -ForegroundColor Yellow
+    elseif ($paths.Count -and -not $skipped) { Write-Host '现有副本均与原始备份一致，无需写入。' }
+    if ($skipped) { Write-Host "有 $skipped 个文件未恢复，未修改这些文件。" -ForegroundColor Yellow }
+    if ($meta.Pending) {
+        $meta.Pending = $false
+        Write-PatchMetadata $meta
+    }
     Show-Status
 }
 
 $Target = Resolve-CurrentTarget
 if ([string]::IsNullOrWhiteSpace($Target)) {
     $stored = Read-PatchMetadata
-    if ($stored -and $stored.TargetPath -and (Test-Path -LiteralPath $stored.TargetPath)) {
+    if ($stored -and $stored.TargetPath -is [string] -and (Test-Path -LiteralPath $stored.TargetPath)) {
         $Target = [IO.Path]::GetFullPath([string]$stored.TargetPath)
         $TargetSource = '补丁记录中的驱动路径'
     }
